@@ -1,0 +1,213 @@
+name: deline-ctrl-windows
+
+# DELine technician controller for Windows x64: an outgoing-only RustDesk build
+# with the built-in MCP server from rustdesk/rustdesk#16470, so a technician's
+# own AI client (Codex, Claude Code) can drive remote sessions on their PC.
+# Steps follow deline-qs-windows.yml / the x64 job in flutter-build.yml.
+#
+# Repository secret (never committed):
+#   DELINE_CTRL_CONFIG  JSON read by src/deline_qs.rs at compile time
+#                       (app name, conn-type, server, key, locked MCP options).
+#                       Its "app-name" must equal DELINE_CTRL_APP below.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["deline/controller-mcp"]
+
+permissions:
+  contents: read
+
+env:
+  SCITER_RUST_VERSION: "1.75"
+  LLVM_VERSION: "15.0.6"
+  FLUTTER_VERSION: "3.24.5"
+  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  VERSION: "1.5.3"
+  DELINE_CTRL_APP: "DELine-Tech"
+
+jobs:
+  generate-bridge:
+    uses: ./.github/workflows/bridge.yml
+
+  build:
+    needs: [generate-bridge]
+    runs-on: windows-2022
+    env:
+      DELINE_QS_CONFIG: ${{ secrets.DELINE_CTRL_CONFIG }}
+    steps:
+      - name: Check configuration
+        shell: bash
+        run: |
+          if [ -z "$DELINE_QS_CONFIG" ]; then
+            echo "DELINE_CTRL_CONFIG secret is required" >&2
+            exit 1
+          fi
+          python3 - <<'EOF'
+          import json, os, sys
+          c = json.loads(os.environ["DELINE_QS_CONFIG"])
+          ok = (c.get("app-name") == os.environ["DELINE_CTRL_APP"]
+                and c.get("hard-settings", {}).get("conn-type") == "outgoing")
+          print("config ok" if ok else "app-name or conn-type does not match")
+          sys.exit(0 if ok else 1)
+          EOF
+
+      - name: Export GitHub Actions cache environment variables
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: recursive
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Install flutter
+        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225 # v2.12.0
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
+
+      - name: Replace engine with rustdesk custom flutter engine
+        run: |
+          flutter doctor -v
+          flutter precache --windows
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+          mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+
+      - name: Patch flutter
+        shell: bash
+        run: |
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
+          cd $(dirname $(dirname $(which flutter)))
+          git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.SCITER_RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+          components: "rustfmt"
+
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          prefix-key: deline-ctrl-windows-2022
+
+      - name: Setup vcpkg with Github Actions binary cache
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+
+      - name: Install vcpkg dependencies
+        env:
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        shell: bash
+        run: |
+          $VCPKG_ROOT/vcpkg install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
+
+      - name: Build
+        run: |
+          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          mv ./flutter/build/windows/x64/runner/Release ./rustdesk
+          mv ./rustdesk/rustdesk.exe "./rustdesk/$env:DELINE_CTRL_APP.exe"
+
+      - name: Rust tests (DELine config and MCP)
+        # Same features and release profile as the build, so the compiled dependencies are reused.
+        # Non-blocking for this test build: check the step result before handing the exe out.
+        continue-on-error: true
+        shell: bash
+        run: |
+          FEATURES=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec --vram --print-features)
+          cargo test --locked --release --lib --features "$FEATURES" -- deline_qs mcp
+
+      - name: Flutter MCP tests
+        continue-on-error: true
+        working-directory: flutter
+        run: |
+          flutter test (Get-ChildItem test/mcp_*_test.dart | ForEach-Object { "test/" + $_.Name })
+
+      - name: MCP smoke test (start the app, list tools over HTTP)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $app = $env:DELINE_CTRL_APP
+          $cfg = Join-Path $env:APPDATA "$app\config"
+          New-Item -ItemType Directory -Force $cfg | Out-Null
+          $bytes = New-Object byte[] 32
+          [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+          $token = [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+          Write-Output "::add-mask::$token"
+          "[options]`nallow-mcp-server = 'Y'`nmcp-server-token = '$token'`n" |
+            Set-Content -Encoding utf8NoBOM (Join-Path $cfg "${app}_local.toml")
+          $p = Start-Process -FilePath ".\rustdesk\$app.exe" -PassThru
+          $url = 'http://127.0.0.1:21119/mcp'
+          $headers = @{ Authorization = "Bearer $token"; Accept = 'application/json, text/event-stream' }
+          function Call($body) {
+            Invoke-RestMethod -Uri $url -Method Post -Headers $headers -ContentType 'application/json' -Body $body -TimeoutSec 10
+          }
+          $init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1"}}}'
+          $ready = $null
+          for ($i = 0; $i -lt 60 -and -not $ready; $i++) {
+            Start-Sleep -Seconds 3
+            try { $ready = Call $init } catch { }
+          }
+          if (-not $ready) {
+            Write-Output "MCP endpoint did not answer within 180 s"
+            Get-ChildItem -Recurse (Join-Path $env:APPDATA "$app") -ErrorAction SilentlyContinue | Select-Object FullName, Length
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            exit 1
+          }
+          Write-Output ("server: " + ($ready.result.serverInfo | ConvertTo-Json -Compress))
+          try {
+            Invoke-WebRequest -Uri $url -Method Post -ContentType 'application/json' -Body $init -TimeoutSec 10 | Out-Null
+            Write-Output "UNEXPECTED: request without token was accepted"
+          } catch { Write-Output ("without token: " + $_.Exception.Response.StatusCode.value__) }
+          $list = Call '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+          $names = $list.result.tools | ForEach-Object { $_.name }
+          Write-Output ("tools (" + $names.Count + "): " + ($names -join ', '))
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          if ($names.Count -lt 5) { exit 1 }
+
+      - name: Find Runner.res
+        continue-on-error: true
+        shell: bash
+        run: |
+          runner_res=$(find . -name "Runner.res")
+          if [ -n "$runner_res" ]; then cp $runner_res ./libs/portable/Runner.res; fi
+
+      - name: Build self-extracting executable
+        shell: bash
+        run: |
+          sed -i '/dpiAware/d' res/manifest.xml
+          pushd ./libs/portable
+          pip3 install -r requirements.txt
+          python3 ./generate.py -f ../../rustdesk/ -o . -e "../../rustdesk/$DELINE_CTRL_APP.exe"
+          popd
+          mkdir -p ./out
+          mv ./target/release/rustdesk-portable-packer.exe "./out/$DELINE_CTRL_APP.exe"
+          cd out && sha256sum "$DELINE_CTRL_APP.exe" > SHA256SUMS && cat SHA256SUMS
+
+      - name: Upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: deline-tech-windows-x64-${{ github.sha }}
+          path: ./out
+          retention-days: 7
