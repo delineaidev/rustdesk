@@ -31,6 +31,34 @@ jobs:
   generate-bridge:
     uses: ./.github/workflows/bridge.yml
 
+  # Fast feedback on the Dart side of the MCP server: analysis and unit tests
+  # finish in minutes, long before the Windows build.
+  mcp-dart:
+    needs: [generate-bridge]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Install flutter
+        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225 # v2.12.0
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+
+      - name: Analyze and test the MCP server
+        working-directory: flutter
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos --no-fatal-warnings lib/mcp lib/web/bridge.dart test/mcp_server_test.dart
+          flutter test test/mcp_*_test.dart
+
   build:
     needs: [generate-bridge]
     runs-on: windows-2022
@@ -194,7 +222,9 @@ jobs:
           $names = $list.result.tools | ForEach-Object { $_.name }
           Write-Output ("tools (" + $names.Count + "): " + ($names -join ', '))
           Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-          if ($names.Count -lt 5) { exit 1 }
+          foreach ($need in 'screenshot', 'wait_for_screen', 'run_actions') {
+            if ($names -notcontains $need) { Write-Output "missing tool: $need"; exit 1 }
+          }
 
       - name: Find Runner.res
         continue-on-error: true

@@ -24,8 +24,53 @@ class McpToolException implements Exception {
 
 class McpImage {
   final List<int> pngBytes;
-  McpImage(this.pngBytes);
+
+  /// `local`: the picture this computer already decoded from the video
+  /// stream. `remote`: an original PNG the peer captured on request.
+  final String source;
+
+  /// Frames decoded for the display up to this one, for [McpBackend.waitForScreen].
+  final int? frameSeq;
+
+  /// True when the backend already applied the requested scale.
+  final bool scaled;
+
+  /// Size of the remote display in the pixels mouse input uses. Null means
+  /// the size of the PNG as the backend returned it.
+  final ({int width, int height})? remoteSize;
+
+  McpImage(this.pngBytes,
+      {this.source = 'remote',
+      this.frameSeq,
+      this.scaled = false,
+      this.remoteSize});
 }
+
+/// The result of [McpBackend.waitForScreen].
+class McpScreenWait {
+  /// A new frame arrived after the starting point.
+  final bool changed;
+
+  /// No frame arrived for the requested quiet time before returning.
+  final bool settled;
+  final int waitedMs;
+  final int? frameSeq;
+
+  McpScreenWait(
+      {required this.changed,
+      required this.settled,
+      required this.waitedMs,
+      this.frameSeq});
+
+  Map<String, dynamic> toJson() => {
+        'changed': changed,
+        'settled': settled,
+        'waited_ms': waitedMs,
+        if (frameSeq != null) 'frame_seq': frameSeq,
+      };
+}
+
+const Set<String> kMcpScreenshotSources = {'auto', 'local', 'remote'};
 
 /// Operations an MCP client may perform. The dispatcher is independent of the
 /// RustDesk FFI so that it can be unit tested without the native library.
@@ -51,7 +96,21 @@ abstract class McpBackend {
   Future<Map<String, dynamic>> authenticate(String sessionId,
       {String? password, String? twoFactorCode});
 
-  Future<McpImage> screenshot(String sessionId, {int display = 0});
+  /// [source] is one of [kMcpScreenshotSources]: `local` reads the picture
+  /// this computer decoded, `remote` asks the peer for an original PNG and
+  /// `auto` tries local first. A local image is returned already scaled by
+  /// [scale]; a remote one is left to the caller.
+  Future<McpImage> screenshot(String sessionId,
+      {int display = 0, String source = 'auto', double scale = 1});
+
+  /// Frames decoded so far for [display], or null when unknown.
+  Future<int?> frameSeq(String sessionId, {int display = 0});
+
+  /// Waits until a frame newer than [afterSeq] (default: the latest one when
+  /// called) arrives and no further frame arrives for [quietMs], or until
+  /// [timeoutMs] passes.
+  Future<McpScreenWait> waitForScreen(String sessionId,
+      {int display = 0, int? afterSeq, int timeoutMs = 5000, int quietMs = 300});
 
   /// [action] is one of [kMcpMouseActions]. Coordinates are pixels from the
   /// top-left of [display]. [button] applies to `down`, `up` and `drag`;
@@ -151,7 +210,54 @@ const _screenshotAfterProp = {
   'type': 'integer',
   'description': 'If set, wait this many milliseconds (0 to 5000) after the '
       'input and return a screenshot of `display`. Choose an index from '
-      '`screenshot_displays`. The delay is a fixed wait.',
+      '`screenshot_displays`. The delay is a fixed wait; '
+      '`screenshot_after_change_ms` is usually faster.',
+};
+
+const _screenshotAfterChangeProp = {
+  'type': 'integer',
+  'description': 'If set, after the input wait until the screen of `display` '
+      'changes and then stays still briefly, at most this many milliseconds '
+      '(100 to 30000), and return a screenshot. Returns as soon as the '
+      'screen settles, so it is usually faster and more reliable than a '
+      'fixed `screenshot_after_ms`. Do not combine the two.',
+};
+
+const _scaleProp = {
+  'type': 'number',
+  'exclusiveMinimum': 0,
+  'maximum': 1,
+  'description': 'Output size factor, greater than 0 and at most 1. '
+      'Default 1 (original size). Mouse input still uses original pixels.',
+};
+
+const _screenshotScaleProp = {
+  'type': 'number',
+  'exclusiveMinimum': 0,
+  'maximum': 1,
+  'description': 'Size factor of the returned screenshot, like `scale` of '
+      '`screenshot`. Default 1.',
+};
+
+const _screenshotSourceProp = {
+  'type': 'string',
+  'enum': ['auto', 'local', 'remote'],
+  'description': '`auto` (default) returns the picture this computer already '
+      'received from the video stream, without a round trip to the peer, and '
+      'falls back to `remote` when it has none. `remote` asks the peer for an '
+      'original lossless PNG: slower, but use it when small text in the '
+      'video picture is hard to read.',
+};
+
+const int kMcpMaxActions = 32;
+
+const Set<String> kMcpActionTypes = {
+  'mouse',
+  'scroll',
+  'type_text',
+  'paste_text',
+  'press_key',
+  'wait',
 };
 
 const _sessionSchema = {
@@ -234,25 +340,51 @@ class McpDispatcher {
         };
     String sid(Map<String, dynamic> a) => _requireString(a, 'session_id');
     Future<Map<String, dynamic>> input(
-        Map<String, dynamic> a, Future<void> Function() send) async {
+        Map<String, dynamic> a, Future<void> Function() send,
+        {String done = 'ok'}) async {
       final after = a['screenshot_after_ms'];
+      final afterChange = a['screenshot_after_change_ms'];
+      if (after != null && afterChange != null) {
+        throw McpToolException('Pass either `screenshot_after_ms` or '
+            '`screenshot_after_change_ms`, not both.');
+      }
       final delay =
           after == null ? null : _requireInt(a, 'screenshot_after_ms');
+      final changeWait = afterChange == null
+          ? null
+          : _requireInt(a, 'screenshot_after_change_ms');
+      if (changeWait != null && (changeWait < 100 || changeWait > 30000)) {
+        throw McpToolException(
+            '`screenshot_after_change_ms` must be between 100 and 30000.');
+      }
+      final scale = _scale(a, 'screenshot_scale');
       final display = _optionalInt(a, 'display');
+      // Count frames from before the input, so a fast change is not missed.
+      final seq = changeWait == null
+          ? null
+          : await backend.frameSeq(sid(a), display: display);
       await send();
-      final result = text('ok');
-      if (delay != null) {
-        await Future.delayed(Duration(milliseconds: delay.clamp(0, 5000)));
-        try {
-          final image = await backend.screenshot(sid(a), display: display);
-          (result['content'] as List).addAll(_imageContent(image, display));
-        } on McpToolException catch (e) {
-          (result['content'] as List).add({
-            'type': 'text',
-            'text': 'The input was sent, but the screenshot failed: '
-                '${e.message}',
-          });
+      final result = text(done);
+      if (delay == null && changeWait == null) return result;
+      final content = result['content'] as List;
+      try {
+        if (changeWait != null) {
+          final wait = await backend.waitForScreen(sid(a),
+              display: display, afterSeq: seq, timeoutMs: changeWait);
+          content.add({'type': 'text', 'text': _describeWait(wait)});
+        } else {
+          await Future.delayed(Duration(milliseconds: delay!.clamp(0, 5000)));
         }
+        final image =
+            await backend.screenshot(sid(a), display: display, scale: scale);
+        content.addAll((await _screenshotResult(image, display, scale))[
+            'content'] as List);
+      } on McpToolException catch (e) {
+        content.add({
+          'type': 'text',
+          'text': 'The input was sent, but the screenshot failed: '
+              '${e.message}',
+        });
       }
       return result;
     }
@@ -412,13 +544,17 @@ class McpDispatcher {
       _Tool(
         'screenshot',
         'Capture the current screen of a remote session as a PNG image. '
+            'By default this is the picture this computer already received '
+            'from the video stream (`source` `local`), returned without a '
+            'round trip to the peer; `source` `remote` asks the peer for an '
+            'original lossless PNG instead. '
             'Optional `scale` reduces the returned image size (e.g. 0.5). '
             'Mouse coordinates always use original remote display pixels: '
             'multiply image coordinates by coordinate_scale_x/y from the '
-            'result before clicking. Scaling reduces returned image bytes, '
-            'not the peer capture time. Allowed in either mode. Take one before '
+            'result before clicking. Allowed in either mode. Take one before '
             'clicking and another afterwards to check the result, or pass '
-            '`screenshot_after_ms` to an input tool.',
+            '`screenshot_after_change_ms` to an input tool. The result\'s '
+            '`frame_seq` can be passed to `wait_for_screen`.',
         {
           'session_id': _sessionIdProp,
           'display': {
@@ -426,48 +562,22 @@ class McpDispatcher {
             'description':
                 'Choose an index in the session\'s screenshot_displays. Default 0.',
           },
-          'scale': {
-            'type': 'number',
-            'exclusiveMinimum': 0,
-            'maximum': 1,
-            'description': 'Output size factor, greater than 0 and at most 1. '
-                'Default 1 (original image). Mouse input still uses original pixels.',
-          },
+          'scale': _scaleProp,
+          'source': _screenshotSourceProp,
         },
         ['session_id'],
         _readOnly,
         (a) async {
-          final value = a['scale'] ?? 1;
-          if (value is! num || !value.isFinite || value <= 0 || value > 1) {
+          final scale = _scale(a, 'scale');
+          final source = a['source'] ?? 'auto';
+          if (!kMcpScreenshotSources.contains(source)) {
             throw McpToolException(
-                '`scale` must be greater than 0 and at most 1.');
+                '`source` must be one of ${kMcpScreenshotSources.join(', ')}.');
           }
           final display = _optionalInt(a, 'display');
-          final original = await backend.screenshot(sid(a), display: display);
-          final remoteSize = pngSize(original.pngBytes);
-          final McpImage image;
-          try {
-            image = McpImage(
-                await scaleMcpPng(original.pngBytes, value.toDouble()));
-          } catch (_) {
-            throw McpToolException('Could not scale the screenshot.');
-          }
-          final size = pngSize(image.pngBytes);
-          return {
-            'content': _imageContent(image, display,
-                remoteSize: value == 1 ? null : remoteSize),
-            'structuredContent': {
-              'display': display,
-              if (size != null) 'width': size.width,
-              if (size != null) 'height': size.height,
-              if (remoteSize != null && size != null) ...{
-                'remote_width': remoteSize.width,
-                'remote_height': remoteSize.height,
-                'coordinate_scale_x': remoteSize.width / size.width,
-                'coordinate_scale_y': remoteSize.height / size.height,
-              },
-            },
-          };
+          final image = await backend.screenshot(sid(a),
+              display: display, source: source as String, scale: scale);
+          return _screenshotResult(image, display, scale);
         },
         outputSchema: {
           'type': 'object',
@@ -479,8 +589,176 @@ class McpDispatcher {
             'remote_height': {'type': 'integer'},
             'coordinate_scale_x': {'type': 'number'},
             'coordinate_scale_y': {'type': 'number'},
+            'source': {
+              'type': 'string',
+              'enum': ['local', 'remote'],
+            },
+            'frame_seq': {'type': 'integer'},
           },
           'required': ['display'],
+        },
+      ),
+      _Tool(
+        'wait_for_screen',
+        'Wait until the remote screen changes and then stays still, e.g. '
+            'while a window opens or a page loads, instead of sleeping a '
+            'fixed time. Returns once no new picture has arrived for '
+            '`quiet_ms` after a change, or after `timeout_ms`. Counts changes '
+            'after this call, or after `after_frame_seq` from an earlier '
+            'screenshot or wait. `changed` false means nothing changed in '
+            'time; `settled` false means it was still changing. Set '
+            '`screenshot` to also get the screen. Allowed in either mode.',
+        {
+          'session_id': _sessionIdProp,
+          'display': {
+            'type': 'integer',
+            'description':
+                'Choose an index in the session\'s screenshot_displays. Default 0.',
+          },
+          'timeout_ms': {
+            'type': 'integer',
+            'description': 'Longest wait, 100 to 30000. Default 5000.',
+          },
+          'quiet_ms': {
+            'type': 'integer',
+            'description':
+                'How long the screen must stay unchanged, 100 to 5000. '
+                    'Default 300.',
+          },
+          'after_frame_seq': {
+            'type': 'integer',
+            'description': '`frame_seq` from an earlier screenshot or wait.',
+          },
+          'screenshot': {
+            'type': 'boolean',
+            'description': 'Also return a screenshot when done. Default false.',
+          },
+          'scale': _scaleProp,
+        },
+        ['session_id'],
+        _readOnly,
+        (a) async {
+          final display = _optionalInt(a, 'display');
+          final timeout =
+              a['timeout_ms'] == null ? 5000 : _requireInt(a, 'timeout_ms');
+          if (timeout < 100 || timeout > 30000) {
+            throw McpToolException('`timeout_ms` must be between 100 and 30000.');
+          }
+          final quiet = a['quiet_ms'] == null ? 300 : _requireInt(a, 'quiet_ms');
+          if (quiet < 100 || quiet > 5000) {
+            throw McpToolException('`quiet_ms` must be between 100 and 5000.');
+          }
+          final after = a['after_frame_seq'] == null
+              ? null
+              : _requireInt(a, 'after_frame_seq');
+          final shot = a['screenshot'] ?? false;
+          if (shot is! bool) {
+            throw McpToolException('Missing or invalid argument: screenshot');
+          }
+          final scale = _scale(a, 'scale');
+          final wait = await backend.waitForScreen(sid(a),
+              display: display,
+              afterSeq: after,
+              timeoutMs: timeout,
+              quietMs: quiet);
+          final value = wait.toJson();
+          final content = <Map<String, dynamic>>[
+            {'type': 'text', 'text': jsonEncode(value)},
+            {'type': 'text', 'text': _describeWait(wait)},
+          ];
+          if (shot) {
+            final image = await backend.screenshot(sid(a),
+                display: display, scale: scale);
+            content.addAll(((await _screenshotResult(image, display, scale))[
+                    'content'] as List)
+                .cast<Map<String, dynamic>>());
+          }
+          return {'content': content, 'structuredContent': value};
+        },
+        outputSchema: {
+          'type': 'object',
+          'properties': {
+            'changed': {'type': 'boolean'},
+            'settled': {'type': 'boolean'},
+            'waited_ms': {'type': 'integer'},
+            'frame_seq': {'type': 'integer'},
+          },
+          'required': ['changed', 'settled', 'waited_ms'],
+        },
+      ),
+      _Tool(
+        'run_actions',
+        'Send several inputs in one call, in order. `mouse`, `scroll`, '
+            '`type_text`, `paste_text` and `press_key` steps take the '
+            'arguments of the tool of that name, without `session_id` and '
+            'screenshot options; a `wait` step pauses for `ms` (0 to 10000). '
+            'Use it for a sequence whose intermediate screens you do not need '
+            'to see, e.g. click a field, press Ctrl+A, type and press Enter, '
+            'to save a round trip per step. Stops at the first step that '
+            'fails and says which steps were sent. 1 to $kMcpMaxActions '
+            'steps; waits add up to at most 30 seconds. The screenshot '
+            'options apply after the last step. Needs agent control.',
+        {
+          'session_id': _sessionIdProp,
+          'actions': {
+            'type': 'array',
+            'minItems': 1,
+            'maxItems': kMcpMaxActions,
+            'items': {
+              'type': 'object',
+              'properties': {
+                'type': {
+                  'type': 'string',
+                  'enum': kMcpActionTypes.toList(),
+                },
+              },
+              'required': ['type'],
+            },
+            'description': 'Steps, e.g. '
+                '[{"type":"mouse","action":"click","x":200,"y":120},'
+                '{"type":"press_key","key":"VK_A","modifiers":["ctrl"]},'
+                '{"type":"type_text","text":"hello"},'
+                '{"type":"wait","ms":300},'
+                '{"type":"press_key","key":"VK_RETURN"}]',
+          },
+          'display': {
+            'type': 'integer',
+            'description': 'Display captured by the screenshot options, '
+                'default 0.',
+          },
+          'screenshot_after_ms': _screenshotAfterProp,
+          'screenshot_after_change_ms': _screenshotAfterChangeProp,
+          'screenshot_scale': _screenshotScaleProp,
+        },
+        ['session_id', 'actions'],
+        _input,
+        (a) async {
+          final steps = _actionSteps(a);
+          return input(a, () async {
+            var sent = 0;
+            for (final step in steps) {
+              final type = step['type'] as String;
+              if (type == 'wait') {
+                await Future.delayed(
+                    Duration(milliseconds: step['ms'] as int));
+              } else {
+                final args = Map<String, dynamic>.of(step)
+                  ..remove('type')
+                  ..remove('screenshot_after_ms')
+                  ..remove('screenshot_after_change_ms')
+                  ..remove('screenshot_scale')
+                  ..['session_id'] = a['session_id'];
+                try {
+                  await _tools[type]!.run(args);
+                } on McpToolException catch (e) {
+                  throw McpToolException(
+                      'Step ${sent + 1} ($type) failed: ${e.message} '
+                      '${sent == 0 ? 'No step was sent.' : 'Steps 1 to $sent were sent.'}');
+                }
+              }
+              sent++;
+            }
+          }, done: 'ok: ${steps.length} steps sent');
         },
       ),
       _Tool(
@@ -515,6 +793,8 @@ class McpDispatcher {
           },
           'modifiers': _modifiersProp,
           'screenshot_after_ms': _screenshotAfterProp,
+          'screenshot_after_change_ms': _screenshotAfterChangeProp,
+          'screenshot_scale': _screenshotScaleProp,
         },
         ['session_id', 'action', 'x', 'y'],
         _input,
@@ -559,6 +839,8 @@ class McpDispatcher {
           },
           'modifiers': _modifiersProp,
           'screenshot_after_ms': _screenshotAfterProp,
+          'screenshot_after_change_ms': _screenshotAfterChangeProp,
+          'screenshot_scale': _screenshotScaleProp,
         },
         ['session_id', 'x', 'y', 'direction', 'amount'],
         _input,
@@ -619,6 +901,8 @@ class McpDispatcher {
                 'default 0.',
           },
           'screenshot_after_ms': _screenshotAfterProp,
+          'screenshot_after_change_ms': _screenshotAfterChangeProp,
+          'screenshot_scale': _screenshotScaleProp,
         },
         ['session_id', 'text'],
         _input,
@@ -675,6 +959,8 @@ class McpDispatcher {
                 'default 0.',
           },
           'screenshot_after_ms': _screenshotAfterProp,
+          'screenshot_after_change_ms': _screenshotAfterChangeProp,
+          'screenshot_scale': _screenshotScaleProp,
         },
         ['session_id', 'text'],
         _input,
@@ -722,6 +1008,8 @@ class McpDispatcher {
                 'default 0.',
           },
           'screenshot_after_ms': _screenshotAfterProp,
+          'screenshot_after_change_ms': _screenshotAfterChangeProp,
+          'screenshot_scale': _screenshotScaleProp,
         },
         ['session_id', 'key'],
         _input,
@@ -775,6 +1063,8 @@ class McpDispatcher {
                 'default 0.',
           },
           'screenshot_after_ms': _screenshotAfterProp,
+          'screenshot_after_change_ms': _screenshotAfterChangeProp,
+          'screenshot_scale': _screenshotScaleProp,
         },
         ['session_id', 'action'],
         _input,
@@ -800,13 +1090,47 @@ class McpDispatcher {
     ];
   }
 
-  List<Map<String, dynamic>> _imageContent(McpImage image, int display,
+  /// Scales [image] unless the backend already did, and describes how image
+  /// pixels map to the remote pixels mouse input uses.
+  Future<Map<String, dynamic>> _screenshotResult(
+      McpImage image, int display, double scale) async {
+    final remoteSize = image.remoteSize ?? pngSize(image.pngBytes);
+    var png = image.pngBytes;
+    if (!image.scaled && scale != 1) {
+      try {
+        png = await scaleMcpPng(png, scale);
+      } catch (_) {
+        throw McpToolException('Could not scale the screenshot.');
+      }
+    }
+    final size = pngSize(png);
+    final mapped = remoteSize != null && size != null && remoteSize != size;
+    return {
+      'content': _imageContent(png, display,
+          remoteSize: mapped ? remoteSize : null),
+      'structuredContent': {
+        'display': display,
+        if (size != null) 'width': size.width,
+        if (size != null) 'height': size.height,
+        if (remoteSize != null && size != null) ...{
+          'remote_width': remoteSize.width,
+          'remote_height': remoteSize.height,
+          'coordinate_scale_x': remoteSize.width / size.width,
+          'coordinate_scale_y': remoteSize.height / size.height,
+        },
+        'source': image.source,
+        if (image.frameSeq != null) 'frame_seq': image.frameSeq,
+      },
+    };
+  }
+
+  List<Map<String, dynamic>> _imageContent(List<int> png, int display,
       {({int width, int height})? remoteSize}) {
-    final size = pngSize(image.pngBytes);
+    final size = pngSize(png);
     return [
       {
         'type': 'image',
-        'data': base64Encode(image.pngBytes),
+        'data': base64Encode(png),
         'mimeType': 'image/png',
       },
       if (size != null)
@@ -894,7 +1218,10 @@ class McpDispatcher {
                   'using mouse or keyboard tools. If a write is refused because '
                   'the human is in control, call `request_control`; call '
                   '`release_control` when you are done. Input tools accept '
-                  '`screenshot_after_ms` to return a screenshot of the result.',
+                  '`screenshot_after_change_ms` to wait until the screen '
+                  'settles and return a screenshot of the result. Use '
+                  '`run_actions` to send a known sequence of inputs in one '
+                  'call and `wait_for_screen` instead of fixed sleeps.',
         };
       case 'ping':
         return {};
@@ -1011,6 +1338,62 @@ class _RpcError implements Exception {
 
 int _optionalInt(Map<String, dynamic> args, String key) =>
     args[key] == null ? 0 : _requireInt(args, key);
+
+double _scale(Map<String, dynamic> args, String key) {
+  final value = args[key] ?? 1;
+  if (value is! num || !value.isFinite || value <= 0 || value > 1) {
+    throw McpToolException('`$key` must be greater than 0 and at most 1.');
+  }
+  return value.toDouble();
+}
+
+String _describeWait(McpScreenWait wait) => !wait.changed
+    ? 'The screen did not change within ${wait.waitedMs} ms.'
+    : wait.settled
+        ? 'The screen changed and settled after ${wait.waitedMs} ms.'
+        : 'The screen was still changing after ${wait.waitedMs} ms.';
+
+/// Validates the steps of `run_actions` before any of them is sent.
+List<Map<String, dynamic>> _actionSteps(Map<String, dynamic> args) {
+  final raw = args['actions'];
+  if (raw is! List || raw.isEmpty || raw.length > kMcpMaxActions) {
+    throw McpToolException(
+        '`actions` must be an array of 1 to $kMcpMaxActions steps.');
+  }
+  var waited = 0;
+  final steps = <Map<String, dynamic>>[];
+  for (var i = 0; i < raw.length; i++) {
+    final step = raw[i];
+    if (step is! Map<String, dynamic>) {
+      throw McpToolException('Step ${i + 1} must be an object.');
+    }
+    final type = step['type'];
+    if (type is! String || !kMcpActionTypes.contains(type)) {
+      throw McpToolException('Step ${i + 1} has an unknown type: $type. Use '
+          'one of ${kMcpActionTypes.join(', ')}.');
+    }
+    if (type == 'wait') {
+      final ms = step['ms'];
+      final value = ms is int
+          ? ms
+          : ms is double && ms == ms.roundToDouble()
+              ? ms.toInt()
+              : null;
+      if (value == null || value < 0 || value > 10000) {
+        throw McpToolException(
+            'Step ${i + 1}: a wait needs `ms` between 0 and 10000.');
+      }
+      waited += value;
+      steps.add({'type': 'wait', 'ms': value});
+    } else {
+      steps.add(step);
+    }
+  }
+  if (waited > 30000) {
+    throw McpToolException('The waits add up to $waited ms; at most 30000.');
+  }
+  return steps;
+}
 
 String? _optionalString(Map<String, dynamic> args, String key) {
   final v = args[key];

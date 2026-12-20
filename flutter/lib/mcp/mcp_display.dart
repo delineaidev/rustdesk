@@ -41,6 +41,19 @@ void mcpCheckScreenshotDisplay(Map<String, dynamic> session, int display) {
   }
 }
 
+/// Checks [display] for reading decoded frames, which needs no peer support
+/// for screenshot requests, only that the display is being streamed.
+void mcpCheckFrameDisplay(Map<String, dynamic> session, int display) {
+  _display(session, display);
+  final captured = session['screenshot_displays'];
+  if (session['screenshot_supported'] == true &&
+      captured is List &&
+      !captured.contains(display)) {
+    throw McpToolException('Display $display is not being captured. Select it '
+        'in a remote window or choose a display from screenshot_displays.');
+  }
+}
+
 ({int x, int y}) mcpRemotePoint(
     Map<String, dynamic> session, int display, int x, int y) {
   final d = _display(session, display);

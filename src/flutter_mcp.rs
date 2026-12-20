@@ -13,10 +13,14 @@ use base::message_proto::{
     ScreenshotResponse,
 };
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs::OpenOptions,
     io::Write,
-    sync::{Mutex, OnceLock, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, OnceLock, RwLock,
+    },
+    time::Instant,
 };
 
 // Results nobody collects, e.g. after a timeout, are dropped oldest first.
@@ -34,6 +38,8 @@ pub struct ConnectionInput {
     /// instead of forwarded events. Recorded under the same gate as the send,
     /// so a handoff can release them before the agent takes over.
     human_keys: Mutex<HashSet<String>>,
+    /// Decoded frames for screenshots taken on this computer.
+    pub frames: McpFrames,
 }
 
 impl Default for ConnectionInput {
@@ -43,6 +49,7 @@ impl Default for ConnectionInput {
             creator_session: Default::default(),
             owner: Default::default(),
             human_keys: Default::default(),
+            frames: Default::default(),
         }
     }
 }
@@ -636,6 +643,14 @@ pub fn save_screenshot(sid: &str, path: &str) -> Option<String> {
     if !response.msg.is_empty() {
         return Some(response.msg);
     }
+    Some(match write_private_file(path, &response.data) {
+        Ok(()) => String::new(),
+        Err(e) => e.to_string(),
+    })
+}
+
+/// Creates `path`, which must not exist yet, readable by the owner only.
+fn write_private_file(path: &str, data: &[u8]) -> std::io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -643,15 +658,211 @@ pub fn save_screenshot(sid: &str, path: &str) -> Option<String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    Some(
-        match options
-            .open(path)
-            .and_then(|mut f| f.write_all(&response.data))
-        {
-            Ok(()) => String::new(),
-            Err(e) => e.to_string(),
-        },
-    )
+    options.open(path).and_then(|mut f| f.write_all(data))
+}
+
+/// The last decoded picture of each display of one connection.
+///
+/// Reading it answers a screenshot without a round trip to the peer, and the
+/// frame counter lets an agent wait until the screen changes. Frames are only
+/// copied once an agent has asked for them ([`McpFrames::arm`]); until then
+/// the counter is all this costs. While armed, the video thread decodes to
+/// memory instead of GPU textures, which cannot be read back.
+#[derive(Default)]
+pub struct McpFrames {
+    armed: AtomicBool,
+    displays: Mutex<HashMap<usize, DisplayFrame>>,
+}
+
+#[derive(Default)]
+struct DisplayFrame {
+    /// Frames decoded for this display, copied or not.
+    seq: u64,
+    last_at: Option<Instant>,
+    /// The copy: rows of `stride` bytes as the decoder wrote them.
+    raw: Vec<u8>,
+    width: usize,
+    height: usize,
+    stride: usize,
+    bgra: bool,
+    /// The frame `raw` holds; 0 when there is none.
+    raw_seq: u64,
+}
+
+/// A copied frame, tightly packed RGB.
+struct CopiedFrame {
+    rgb: Vec<u8>,
+    width: usize,
+    height: usize,
+    seq: u64,
+}
+
+impl McpFrames {
+    /// Starts copying decoded frames. Returns whether they were copied before.
+    pub fn arm(&self) -> bool {
+        self.armed.swap(true, Ordering::Relaxed)
+    }
+
+    pub fn armed(&self) -> bool {
+        self.armed.load(Ordering::Relaxed)
+    }
+
+    /// Called by the video thread for every frame decoded to memory, before
+    /// the renderer may take over the buffer.
+    pub fn on_rgba(&self, display: usize, rgba: &scrap::ImageRgb) {
+        let mut displays = self.displays.lock().unwrap();
+        let frame = displays.entry(display).or_default();
+        frame.seq += 1;
+        frame.last_at = Some(Instant::now());
+        if !self.armed() {
+            return;
+        }
+        let bgra = match rgba.fmt() {
+            scrap::ImageFormat::ABGR => false,
+            scrap::ImageFormat::ARGB => true,
+            _ => return,
+        };
+        let (width, height) = (rgba.w, rgba.h);
+        let Some(stride) = rgba_stride(width, height, rgba.align(), rgba.raw.len()) else {
+            return;
+        };
+        frame.raw.clear();
+        frame.raw.extend_from_slice(&rgba.raw[..stride * height]);
+        frame.width = width;
+        frame.height = height;
+        frame.stride = stride;
+        frame.bgra = bgra;
+        frame.raw_seq = frame.seq;
+    }
+
+    /// Called by the video thread for every frame decoded to a GPU texture.
+    pub fn on_texture(&self, display: usize) {
+        let mut displays = self.displays.lock().unwrap();
+        let frame = displays.entry(display).or_default();
+        frame.seq += 1;
+        frame.last_at = Some(Instant::now());
+    }
+
+    /// Arms the copy and reports `display` as JSON: `seq` frames decoded,
+    /// whether the latest one is `fresh` (copied), and its `age_ms`, -1 before
+    /// the first frame.
+    pub fn state(&self, display: usize) -> String {
+        self.arm();
+        let displays = self.displays.lock().unwrap();
+        let (seq, fresh, age_ms) = match displays.get(&display) {
+            Some(f) => (
+                f.seq,
+                f.raw_seq != 0 && f.raw_seq == f.seq,
+                f.last_at
+                    .map(|t| t.elapsed().as_millis() as i64)
+                    .unwrap_or(-1),
+            ),
+            None => (0, false, -1),
+        };
+        serde_json::json!({ "seq": seq, "fresh": fresh, "age_ms": age_ms }).to_string()
+    }
+
+    fn copy(&self, display: usize) -> Result<CopiedFrame, String> {
+        // Copy under the lock, convert outside it: the video thread waits for it.
+        let (raw, width, height, stride, bgra, seq) = {
+            let displays = self.displays.lock().unwrap();
+            let f = displays
+                .get(&display)
+                .ok_or_else(|| format!("No picture of display {display} has been decoded yet."))?;
+            if f.raw_seq == 0 || f.raw_seq != f.seq {
+                return Err(format!(
+                    "The latest picture of display {display} is not in memory."
+                ));
+            }
+            (f.raw.clone(), f.width, f.height, f.stride, f.bgra, f.seq)
+        };
+        let mut rgb = Vec::with_capacity(width * height * 3);
+        for row in raw.chunks(stride).take(height) {
+            for px in row[..width * 4].chunks_exact(4) {
+                if bgra {
+                    rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+                } else {
+                    rgb.extend_from_slice(&px[..3]);
+                }
+            }
+        }
+        Ok(CopiedFrame {
+            rgb,
+            width,
+            height,
+            seq,
+        })
+    }
+
+    /// Encodes the latest copied frame of `display` as a PNG, `scale` times
+    /// its size, and writes it to `path`, which must not exist. Returns JSON
+    /// with `width`/`height` of the PNG, `frame_width`/`frame_height` of the
+    /// decoded picture and its `seq`, or with `error`.
+    pub fn save_png(&self, display: usize, scale: f64, path: &str) -> String {
+        self.arm();
+        match self.encode_png(display, scale) {
+            Ok((png, width, height, frame)) => match write_private_file(path, &png) {
+                Ok(()) => serde_json::json!({
+                    "width": width,
+                    "height": height,
+                    "frame_width": frame.width,
+                    "frame_height": frame.height,
+                    "seq": frame.seq,
+                })
+                .to_string(),
+                Err(e) => serde_json::json!({ "error": e.to_string() }).to_string(),
+            },
+            Err(e) => serde_json::json!({ "error": e }).to_string(),
+        }
+    }
+
+    fn encode_png(
+        &self,
+        display: usize,
+        scale: f64,
+    ) -> Result<(Vec<u8>, u32, u32, CopiedFrame), String> {
+        use image::ImageEncoder;
+        if !(scale > 0.0 && scale <= 1.0) {
+            return Err("`scale` must be greater than 0 and at most 1.".to_owned());
+        }
+        let mut frame = self.copy(display)?;
+        let (width, height) = (frame.width as u32, frame.height as u32);
+        let rgb = std::mem::take(&mut frame.rgb);
+        let image = image::RgbImage::from_raw(width, height, rgb)
+            .ok_or_else(|| "Invalid picture size.".to_owned())?;
+        let image = if scale < 1.0 {
+            let w = ((width as f64 * scale).round() as u32).clamp(1, width);
+            let h = ((height as f64 * scale).round() as u32).clamp(1, height);
+            image::imageops::resize(&image, w, h, image::imageops::FilterType::Triangle)
+        } else {
+            image
+        };
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new_with_quality(
+            &mut png,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Adaptive,
+        )
+        .write_image(
+            image.as_raw(),
+            image.width(),
+            image.height(),
+            image::ColorType::Rgb8,
+        )
+        .map_err(|e| format!("Could not encode the screenshot: {e}"))?;
+        Ok((png, image.width(), image.height(), frame))
+    }
+}
+
+/// Bytes per row of a decoded RGBA picture, whose rows the decoders pad to
+/// `align` bytes. None when `len` cannot hold the picture.
+fn rgba_stride(width: usize, height: usize, align: usize, len: usize) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let align = align.max(1);
+    let stride = (width * 4 + align - 1) / align * align;
+    (len >= stride * height).then_some(stride)
 }
 
 #[cfg(test)]
@@ -1567,5 +1778,112 @@ mod tests {
             keys_of(&keys)
         );
         crate::flutter_ffi::session_close(session_id);
+    }
+
+    fn frame(fmt: scrap::ImageFormat, w: usize, h: usize, align: usize, px: [u8; 4]) -> scrap::ImageRgb {
+        let stride = rgba_stride(w, h, align, usize::MAX).unwrap();
+        let mut raw = vec![0xEE; stride * h];
+        for y in 0..h {
+            for x in 0..w {
+                raw[y * stride + x * 4..][..4].copy_from_slice(&px);
+            }
+        }
+        scrap::ImageRgb {
+            raw,
+            w,
+            h,
+            fmt,
+            align,
+        }
+    }
+
+    fn state(frames: &McpFrames, display: usize) -> serde_json::Value {
+        serde_json::from_str(&frames.state(display)).unwrap()
+    }
+
+    #[test]
+    fn mcp_frames_count_frames_but_copy_only_when_armed() {
+        let frames = McpFrames::default();
+        let f = frame(scrap::ImageFormat::ABGR, 3, 2, 1, [1, 2, 3, 255]);
+        frames.on_rgba(0, &f);
+        assert!(!frames.armed());
+        assert!(frames.copy(0).is_err(), "unarmed frames must not be copied");
+        let s = state(&frames, 0);
+        assert!(frames.armed(), "asking for the state arms the copy");
+        assert_eq!(s["seq"], 1);
+        assert_eq!(s["fresh"], false);
+        frames.on_rgba(0, &f);
+        let s = state(&frames, 0);
+        assert_eq!(s["seq"], 2);
+        assert_eq!(s["fresh"], true);
+        assert!(s["age_ms"].as_i64().unwrap() >= 0);
+        assert_eq!(state(&frames, 1)["age_ms"], -1);
+    }
+
+    #[test]
+    fn mcp_frames_drop_row_padding_and_fix_channel_order() {
+        let frames = McpFrames::default();
+        frames.arm();
+        // ABGR is R,G,B,A in memory; ARGB is B,G,R,A. Rows padded to 64 bytes.
+        frames.on_rgba(0, &frame(scrap::ImageFormat::ABGR, 5, 3, 64, [10, 20, 30, 255]));
+        frames.on_rgba(1, &frame(scrap::ImageFormat::ARGB, 5, 3, 64, [10, 20, 30, 255]));
+        let a = frames.copy(0).unwrap();
+        assert_eq!((a.width, a.height, a.seq), (5, 3, 1));
+        assert_eq!(a.rgb.len(), 5 * 3 * 3);
+        assert!(a.rgb.chunks_exact(3).all(|p| p == [10, 20, 30]));
+        let b = frames.copy(1).unwrap();
+        assert!(b.rgb.chunks_exact(3).all(|p| p == [30, 20, 10]));
+    }
+
+    #[test]
+    fn mcp_frames_gpu_frame_is_not_served_stale() {
+        let frames = McpFrames::default();
+        frames.arm();
+        frames.on_rgba(0, &frame(scrap::ImageFormat::ABGR, 2, 2, 1, [0, 0, 0, 255]));
+        frames.on_texture(0);
+        let s = state(&frames, 0);
+        assert_eq!(s["seq"], 2);
+        assert_eq!(s["fresh"], false);
+        assert!(frames.copy(0).is_err());
+    }
+
+    #[test]
+    fn mcp_frames_short_buffer_is_ignored() {
+        let frames = McpFrames::default();
+        frames.arm();
+        let mut f = frame(scrap::ImageFormat::ABGR, 4, 4, 1, [0, 0, 0, 255]);
+        f.raw.truncate(10);
+        frames.on_rgba(0, &f);
+        assert_eq!(state(&frames, 0)["fresh"], false);
+        assert_eq!(rgba_stride(0, 4, 1, 100), None);
+        assert_eq!(rgba_stride(3, 1, 64, 64), Some(64));
+    }
+
+    #[test]
+    fn mcp_frames_save_scaled_png() {
+        let frames = McpFrames::default();
+        frames.arm();
+        frames.on_rgba(0, &frame(scrap::ImageFormat::ARGB, 40, 20, 64, [0, 0, 255, 255]));
+        let path = std::env::temp_dir().join(format!("mcp_frames_{}.png", SessionID::new_v4()));
+        let path = path.to_str().unwrap().to_owned();
+        let r: serde_json::Value =
+            serde_json::from_str(&frames.save_png(0, 0.5, &path)).unwrap();
+        assert_eq!(r["width"], 20);
+        assert_eq!(r["height"], 10);
+        assert_eq!(r["frame_width"], 40);
+        assert_eq!(r["frame_height"], 20);
+        assert_eq!(r["seq"], 1);
+        let png = std::fs::read(&path).unwrap();
+        let image = image::load_from_memory(&png).unwrap().to_rgb8();
+        assert_eq!(image.dimensions(), (20, 10));
+        assert_eq!(image.get_pixel(3, 3).0, [255, 0, 0]);
+        // The path must be new: a second write is refused.
+        let again: serde_json::Value =
+            serde_json::from_str(&frames.save_png(0, 1.0, &path)).unwrap();
+        assert!(again["error"].is_string());
+        std::fs::remove_file(&path).ok();
+        for scale in [0.0, -1.0, 1.5, f64::NAN] {
+            assert!(frames.encode_png(0, scale).is_err(), "scale {scale}");
+        }
     }
 }

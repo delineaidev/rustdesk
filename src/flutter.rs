@@ -675,6 +675,11 @@ impl FlutterHandler {
 }
 
 impl InvokeUiSession for FlutterHandler {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn prefer_cpu_frames(&self) -> bool {
+        self.mcp.frames.armed()
+    }
+
     // On the event stream, so that it keeps its order with the cursor_id events around it.
     fn set_cursor_data(&self, cd: CursorData) {
         let colors = cd.colors.to_vec();
@@ -873,6 +878,8 @@ impl InvokeUiSession for FlutterHandler {
     #[inline]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
+        // Before the soft renderer swaps the buffer away.
+        self.mcp.frames.on_rgba(display, rgba);
         let use_texture_render = self.use_texture_render.load(Ordering::Relaxed);
         self.on_rgba_flutter_texture_render(use_texture_render, display, rgba);
         if !use_texture_render {
@@ -889,6 +896,8 @@ impl InvokeUiSession for FlutterHandler {
     #[inline]
     #[cfg(feature = "vram")]
     fn on_texture(&self, display: usize, texture: *mut c_void) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.mcp.frames.on_texture(display);
         if !self.use_texture_render.load(Ordering::Relaxed) {
             return;
         }

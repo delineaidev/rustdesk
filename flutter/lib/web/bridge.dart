@@ -2007,6 +2007,19 @@ class RustdeskImpl {
     throw UnimplementedError("sessionSaveMcpScreenshot");
   }
 
+  String sessionMcpFrameState(
+          {required UuidValue sessionId, required int display, dynamic hint}) =>
+      '';
+
+  Future<String> sessionMcpLocalScreenshot(
+      {required UuidValue sessionId,
+      required int display,
+      required double scale,
+      required String path,
+      dynamic hint}) {
+    throw UnimplementedError("sessionMcpLocalScreenshot");
+  }
+
   String sessionMcpConnectionId({required UuidValue sessionId, dynamic hint}) => '';
 
   String mcpSessionId({required String connectionId, dynamic hint}) => '';

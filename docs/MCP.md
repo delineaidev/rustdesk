@@ -29,6 +29,14 @@ The result reports the returned image's `width` and `height`, the original `remo
 
 RustDesk maps those original pixels to the selected monitor's input coordinates, including per-monitor scaling on Wayland. Screenshots attached through `screenshot_after_ms` use the original resolution. If an input succeeds and its screenshot is unavailable, the tool reports both outcomes.
 
+## Local frames, waiting for the screen and batches
+
+`screenshot` takes `source`: `auto` (default), `local` or `remote`. `local` encodes the picture this computer already decoded from the video stream, so it needs no round trip to the peer; the video is lossy, so `remote` (the original PNG from the peer, as above) is better for reading small text. `auto` uses `local` and falls back to `remote` while no decoded frame is in memory. The first local screenshot of a connection starts keeping a copy of each decoded frame and asks the peer for a key frame; a display decoded on the GPU switches to memory decoding from then on, because GPU textures are not read back. A local image is scaled natively, and its coordinate mapping uses the display size the peer reported. Results report `source` and `frame_seq`, the number of frames decoded so far for that display.
+
+`wait_for_screen` waits until a frame newer than `after_frame_seq` (default: the latest frame when called) arrives and then no frame arrives for `quiet_ms` (default 300), or until `timeout_ms` (default 5000, at most 30000). It reports `changed`, `settled`, `waited_ms` and `frame_seq`, and can return a screenshot. Peers send frames only when the picture changes, but a blinking caret or a clock also counts as a change. Input tools accept `screenshot_after_change_ms`, which records the frame count before the input, waits the same way after it and returns a screenshot; it cannot be combined with `screenshot_after_ms`. `screenshot_scale` scales attached screenshots.
+
+`run_actions` sends 1 to 32 steps in order through the ordinary input tools: `mouse`, `scroll`, `type_text`, `paste_text`, `press_key` (same arguments, without `session_id` and screenshot options) and `wait` (`ms`, 0 to 10000, at most 30000 in total). Step types and waits are checked before anything is sent; each input step is still validated and permission-checked when it runs, and the call stops at the first failing step and reports which steps were sent.
+
 ## Remote session actions
 
 `remote_action` runs `ctrl_alt_del`, `lock_screen` or `os_password`. It requires current agent control, keyboard permission and a non-view-only session, and shares the input queue and native grant checks with the input tools. Taking control back cancels queued actions.

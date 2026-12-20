@@ -359,6 +359,35 @@ pub fn session_save_mcp_screenshot(
     return Some("Not supported".to_owned());
 }
 
+/// Starts keeping decoded frames of this connection for MCP screenshots and
+/// returns the frame state of `display` as JSON (`seq`, `fresh`, `age_ms`),
+/// or "" for an unknown session.
+#[allow(unused_variables)]
+pub fn session_mcp_frame_state(session_id: SessionID, display: usize) -> SyncReturn<String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some(s) = sessions::get_session_by_session_id(&session_id) {
+        return SyncReturn(s.ui_handler.mcp.frames.state(display));
+    }
+    SyncReturn(String::new())
+}
+
+/// Writes the last decoded frame of `display` as a PNG to `path`, which must
+/// not exist, scaled by `scale`. Returns JSON with the sizes and frame `seq`,
+/// or with `error`.
+#[allow(unused_variables)]
+pub fn session_mcp_local_screenshot(
+    session_id: SessionID,
+    display: usize,
+    scale: f64,
+    path: String,
+) -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some(s) = sessions::get_session_by_session_id(&session_id) {
+        return s.ui_handler.mcp.frames.save_png(display, scale, &path);
+    }
+    r#"{"error":"Unknown session."}"#.to_owned()
+}
+
 #[allow(unused_variables)]
 pub fn session_mcp_connection_id(session_id: SessionID) -> SyncReturn<String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

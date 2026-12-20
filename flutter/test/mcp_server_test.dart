@@ -35,9 +35,18 @@ final png1920x1080 = <int>[
   0x38,
 ];
 
+/// The same header with another size.
+List<int> pngOfSize(int width, int height) {
+  List<int> be32(int v) => [v >> 24 & 0xff, v >> 16 & 0xff, v >> 8 & 0xff, v & 0xff];
+  return [...png1920x1080.sublist(0, 16), ...be32(width), ...be32(height)];
+}
+
 class _FakeBackend implements McpBackend {
   final calls = <String>[];
   List<int>? screenshotBytes;
+  McpImage? localImage;
+  McpScreenWait screenWait = McpScreenWait(
+      changed: true, settled: true, waitedMs: 120, frameSeq: 12);
 
   @override
   Future<List<Map<String, dynamic>>> listPeers() async => [
@@ -86,12 +95,31 @@ class _FakeBackend implements McpBackend {
   }
 
   @override
-  Future<McpImage> screenshot(String sessionId, {int display = 0}) async {
-    calls.add('screenshot $sessionId $display');
+  Future<McpImage> screenshot(String sessionId,
+      {int display = 0, String source = 'auto', double scale = 1}) async {
+    calls.add('screenshot $sessionId $display'
+        '${source == 'auto' ? '' : ' $source'}'
+        '${scale == 1 ? '' : ' x$scale'}');
     if (sessionId == 'shot-timeout') {
       throw McpToolException('Timed out waiting for the screenshot.');
     }
-    return McpImage(screenshotBytes ?? png1920x1080);
+    return localImage ?? McpImage(screenshotBytes ?? png1920x1080);
+  }
+
+  @override
+  Future<int?> frameSeq(String sessionId, {int display = 0}) async {
+    calls.add('frame_seq $sessionId $display');
+    return 7;
+  }
+
+  @override
+  Future<McpScreenWait> waitForScreen(String sessionId,
+      {int display = 0,
+      int? afterSeq,
+      int timeoutMs = 5000,
+      int quietMs = 300}) async {
+    calls.add('wait $sessionId $display $afterSeq $timeoutMs $quietMs');
+    return screenWait;
   }
 
   @override
@@ -224,6 +252,8 @@ void main() {
         'press_key',
         'remote_action',
         'disconnect',
+        'wait_for_screen',
+        'run_actions',
       });
       for (final t in r['result']['tools']) {
         expect(t['inputSchema']['type'], 'object');
@@ -273,6 +303,7 @@ void main() {
         'remote_height': 5,
         'coordinate_scale_x': 7 / 4,
         'coordinate_scale_y': 5 / 3,
+        'source': 'remote',
       });
       expect(result['content'][1]['text'],
           contains('Mouse coordinates use remote pixels'));
@@ -300,6 +331,214 @@ void main() {
         expect(r['result']['isError'], true);
       }
       expect(backend.calls, isEmpty);
+    });
+
+    test('local screenshots are not scaled again and map coordinates',
+        () async {
+      backend.localImage = McpImage(pngOfSize(960, 540),
+          source: 'local',
+          frameSeq: 9,
+          scaled: true,
+          remoteSize: (width: 1920, height: 1080));
+      final r = await _rpc(
+          dispatcher,
+          _call('screenshot',
+              {'session_id': 's', 'scale': 0.5, 'source': 'local'}));
+      final result = r['result'];
+      expect(result['isError'], false);
+      expect(result['structuredContent'], {
+        'display': 0,
+        'width': 960,
+        'height': 540,
+        'remote_width': 1920,
+        'remote_height': 1080,
+        'coordinate_scale_x': 2.0,
+        'coordinate_scale_y': 2.0,
+        'source': 'local',
+        'frame_seq': 9,
+      });
+      expect(result['content'][1]['text'], contains('multiply image x by 2'));
+      expect(backend.calls, ['screenshot s 0 local x0.5']);
+    });
+
+    test('invalid screenshot sources fail before capturing', () async {
+      for (final source in ['gpu', 1, true]) {
+        final r = await _rpc(dispatcher,
+            _call('screenshot', {'session_id': 's', 'source': source}));
+        expect(r['result']['isError'], true);
+      }
+      expect(backend.calls, isEmpty);
+    });
+
+    test('screenshot_after_change_ms waits for the screen to settle',
+        () async {
+      final r = await _rpc(
+          dispatcher,
+          _call('mouse', {
+            'session_id': 's',
+            'action': 'click',
+            'x': 10,
+            'y': 20,
+            'screenshot_after_change_ms': 2000,
+          }));
+      final content = r['result']['content'] as List;
+      expect(content[0]['text'], 'ok');
+      expect(content[1]['text'], contains('changed and settled after 120 ms'));
+      expect(content[2]['type'], 'image');
+      expect(backend.calls, [
+        'frame_seq s 0',
+        'mouse s click 10 20 d0',
+        'wait s 0 7 2000 300',
+        'screenshot s 0',
+      ]);
+    });
+
+    test('screenshot waits are validated before any input is sent', () async {
+      for (final args in [
+        {'screenshot_after_ms': 0, 'screenshot_after_change_ms': 500},
+        {'screenshot_after_change_ms': 50},
+        {'screenshot_after_change_ms': 40000},
+        {'screenshot_after_ms': 0, 'screenshot_scale': 2},
+      ]) {
+        final r = await _rpc(
+            dispatcher,
+            _call('type_text',
+                {'session_id': 's', 'text': 'hello', ...args}));
+        expect(r['result']['isError'], isTrue, reason: '$args');
+      }
+      expect(backend.calls, isEmpty);
+    });
+
+    test('a screen that does not change is reported', () async {
+      backend.screenWait = McpScreenWait(
+          changed: false, settled: false, waitedMs: 500, frameSeq: 7);
+      final r = await _rpc(
+          dispatcher,
+          _call('press_key', {
+            'session_id': 's',
+            'key': 'VK_F5',
+            'screenshot_after_change_ms': 500,
+          }));
+      final content = r['result']['content'] as List;
+      expect(content[1]['text'], contains('did not change within 500 ms'));
+      expect(content[2]['type'], 'image');
+    });
+
+    test('wait_for_screen returns its result and an optional screenshot',
+        () async {
+      final r = await _rpc(
+          dispatcher,
+          _call('wait_for_screen', {
+            'session_id': 's',
+            'timeout_ms': 1000,
+            'quiet_ms': 200,
+            'after_frame_seq': 5,
+            'screenshot': true,
+          }));
+      final result = r['result'];
+      expect(result['structuredContent'], {
+        'changed': true,
+        'settled': true,
+        'waited_ms': 120,
+        'frame_seq': 12,
+      });
+      expect((result['content'] as List).any((c) => c['type'] == 'image'),
+          isTrue);
+      expect(backend.calls, ['wait s 0 5 1000 200', 'screenshot s 0']);
+    });
+
+    test('wait_for_screen validates its arguments', () async {
+      for (final args in [
+        {'timeout_ms': 50},
+        {'timeout_ms': 40000},
+        {'quiet_ms': 50},
+        {'quiet_ms': 6000},
+        {'screenshot': 'yes'},
+        {'after_frame_seq': 'x'},
+        {'scale': 0},
+      ]) {
+        final r = await _rpc(dispatcher,
+            _call('wait_for_screen', {'session_id': 's', ...args}));
+        expect(r['result']['isError'], isTrue, reason: '$args');
+      }
+      expect(backend.calls, isEmpty);
+    });
+
+    test('run_actions sends its steps in order', () async {
+      final r = await _rpc(
+          dispatcher,
+          _call('run_actions', {
+            'session_id': 's',
+            'actions': [
+              {'type': 'mouse', 'action': 'click', 'x': 10, 'y': 20},
+              {
+                'type': 'press_key',
+                'key': 'VK_A',
+                'modifiers': ['ctrl'],
+                'screenshot_after_ms': 0,
+              },
+              {'type': 'type_text', 'text': 'hello'},
+              {'type': 'wait', 'ms': 0},
+              {'type': 'press_key', 'key': 'VK_RETURN'},
+            ],
+            'screenshot_after_change_ms': 1000,
+          }));
+      final content = r['result']['content'] as List;
+      expect(r['result']['isError'], false);
+      expect(content[0]['text'], 'ok: 5 steps sent');
+      expect(backend.calls, [
+        'frame_seq s 0',
+        'mouse s click 10 20 d0',
+        'key s VK_A ctrl press',
+        'type s hello',
+        'key s VK_RETURN  press',
+        'wait s 0 7 1000 300',
+        'screenshot s 0',
+      ]);
+    });
+
+    test('run_actions validates every step before sending any', () async {
+      for (final actions in [
+        [],
+        [for (var i = 0; i < 33; i++) {'type': 'wait', 'ms': 0}],
+        ['click'],
+        [
+          {'type': 'type_text', 'text': 'a'},
+          {'type': 'shell', 'command': 'dir'},
+        ],
+        [
+          {'type': 'type_text', 'text': 'a'},
+          {'type': 'wait', 'ms': 20000},
+        ],
+        [
+          {'type': 'wait'},
+        ],
+        [for (var i = 0; i < 4; i++) {'type': 'wait', 'ms': 9000}],
+        'not a list',
+      ]) {
+        final r = await _rpc(dispatcher,
+            _call('run_actions', {'session_id': 's', 'actions': actions}));
+        expect(r['result']['isError'], isTrue, reason: '$actions');
+      }
+      expect(backend.calls, isEmpty);
+    });
+
+    test('run_actions stops at the first failing step', () async {
+      final r = await _rpc(
+          dispatcher,
+          _call('run_actions', {
+            'session_id': 's',
+            'actions': [
+              {'type': 'type_text', 'text': 'hello'},
+              {'type': 'press_key', 'key': 'UnknownKey'},
+              {'type': 'type_text', 'text': 'world'},
+            ],
+          }));
+      expect(r['result']['isError'], isTrue);
+      final text = r['result']['content'][0]['text'] as String;
+      expect(text, contains('Step 2 (press_key) failed'));
+      expect(text, contains('Steps 1 to 1 were sent.'));
+      expect(backend.calls, ['type s hello']);
     });
 
     test('mouse validates action and coordinates', () async {

@@ -23,6 +23,11 @@ const Duration _kAuthWaitTimeout = Duration(seconds: 20);
 // Approvals that take longer keep running and later calls pick them up.
 const Duration _kCallBudget = Duration(seconds: 25);
 const Duration _kScreenshotTimeout = Duration(seconds: 15);
+// How long a local screenshot waits for a decoded frame before asking the peer.
+const Duration _kLocalFrameTimeout = Duration(seconds: 2);
+const Duration _kFramePoll = Duration(milliseconds: 30);
+
+typedef _FrameState = ({int seq, bool fresh, int ageMs});
 
 /// The remote window did not answer, usually because it is still starting.
 class McpWindowBusy extends McpToolException {
@@ -592,7 +597,18 @@ class RustDeskMcpBackend implements McpBackend {
   }
 
   @override
-  Future<McpImage> screenshot(String sessionId, {int display = 0}) async {
+  Future<McpImage> screenshot(String sessionId,
+      {int display = 0, String source = 'auto', double scale = 1}) async {
+    if (source != 'remote') {
+      final session = await _ready(sessionId);
+      mcpCheckFrameDisplay(session, display);
+      final local = await _localScreenshot(session, sessionId, display, scale);
+      if (local != null) return local;
+      if (source == 'local') {
+        throw McpToolException('No decoded picture of display $display is '
+            'available yet. Try again, or use `source` `remote`.');
+      }
+    }
     Future<void> checkDisplay() async =>
         mcpCheckScreenshotDisplay(await _ready(sessionId), display);
     await checkDisplay();
@@ -608,6 +624,103 @@ class RustDeskMcpBackend implements McpBackend {
     } finally {
       done.complete();
       if (_lastScreenshot == done.future) _lastScreenshot = null;
+    }
+  }
+
+  /// The frame state of [display]; asking for it makes the native side keep
+  /// decoded frames of this connection.
+  _FrameState _frameState(String sessionId, int display) {
+    final raw = bind.sessionMcpFrameState(
+        sessionId: UuidValue(sessionId), display: display);
+    if (raw.isEmpty) throw McpToolException('Unknown session_id: $sessionId');
+    final m = jsonDecode(raw) as Map<String, dynamic>;
+    return (
+      seq: m['seq'] as int,
+      fresh: m['fresh'] as bool,
+      ageMs: m['age_ms'] as int,
+    );
+  }
+
+  /// Encodes the picture this computer decoded for [display], or returns null
+  /// when there is none in memory, e.g. before the first frame after arming.
+  Future<McpImage?> _localScreenshot(Map<String, dynamic> session,
+      String sessionId, int display, double scale) async {
+    var state = _frameState(sessionId, display);
+    if (!state.fresh) {
+      // The first request arms the copy, and a GPU-decoded stream switches to
+      // memory on its next key frame: ask the peer for one.
+      bind.sessionRefresh(sessionId: UuidValue(sessionId), display: display);
+      final deadline = DateTime.now().add(_kLocalFrameTimeout);
+      while (!state.fresh && DateTime.now().isBefore(deadline)) {
+        await Future.delayed(_kFramePoll);
+        _checkRunning();
+        state = _frameState(sessionId, display);
+      }
+      if (!state.fresh) return null;
+    }
+    final file = File(
+        '${Directory.systemTemp.path}/rustdesk_mcp_${Uuid().v4()}.png');
+    try {
+      final result = jsonDecode(await bind.sessionMcpLocalScreenshot(
+          sessionId: UuidValue(sessionId),
+          display: display,
+          scale: scale,
+          path: file.path)) as Map<String, dynamic>;
+      if (result['error'] != null) {
+        debugPrint('MCP local screenshot unavailable: ${result['error']}');
+        return null;
+      }
+      final d = (session['displays'] as List)[display] as Map<String, dynamic>;
+      return McpImage(await file.readAsBytes(),
+          source: 'local',
+          frameSeq: result['seq'] as int,
+          scaled: true,
+          remoteSize: (width: d['width'] as int, height: d['height'] as int));
+    } finally {
+      try {
+        await file.delete();
+      } catch (_) {}
+    }
+  }
+
+  @override
+  Future<int?> frameSeq(String sessionId, {int display = 0}) async {
+    mcpCheckFrameDisplay(await _ready(sessionId), display);
+    return _frameState(sessionId, display).seq;
+  }
+
+  @override
+  Future<McpScreenWait> waitForScreen(String sessionId,
+      {int display = 0,
+      int? afterSeq,
+      int timeoutMs = 5000,
+      int quietMs = 300}) async {
+    mcpCheckFrameDisplay(await _ready(sessionId), display);
+    final start = DateTime.now();
+    final deadline = start.add(Duration(milliseconds: timeoutMs));
+    int waited() => DateTime.now().difference(start).inMilliseconds;
+    var state = _frameState(sessionId, display);
+    final base = afterSeq ?? state.seq;
+    while (true) {
+      final changed = state.seq > base;
+      // age_ms is measured natively, so it is exact between two polls.
+      if (changed && state.ageMs >= quietMs) {
+        return McpScreenWait(
+            changed: true,
+            settled: true,
+            waitedMs: waited(),
+            frameSeq: state.seq);
+      }
+      if (!DateTime.now().isBefore(deadline)) {
+        return McpScreenWait(
+            changed: changed,
+            settled: false,
+            waitedMs: waited(),
+            frameSeq: state.seq);
+      }
+      await Future.delayed(_kFramePoll);
+      _checkRunning();
+      state = _frameState(sessionId, display);
     }
   }
 

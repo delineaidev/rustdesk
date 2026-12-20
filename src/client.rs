@@ -2649,6 +2649,8 @@ pub struct VideoHandler {
     _display: usize, // useful for debug
     fail_counter: usize,
     first_frame: bool,
+    /// Decode to memory even when GPU decoding is available.
+    force_cpu: bool,
 }
 
 impl VideoHandler {
@@ -2681,6 +2683,7 @@ impl VideoHandler {
             _display,
             fail_counter: 0,
             first_frame: true,
+            force_cpu: false,
         }
     }
 
@@ -2746,7 +2749,12 @@ impl VideoHandler {
         );
         #[cfg(target_os = "macos")]
         self.rgb.set_align(crate::get_dst_align_rgba());
-        let luid = Self::get_adapter_luid();
+        // GPU decoding needs the adapter; without it the decoder writes memory.
+        let luid = if self.force_cpu {
+            None
+        } else {
+            Self::get_adapter_luid()
+        };
         let format = format.unwrap_or(self.decoder.format());
         self.decoder = Decoder::new(format, luid);
         self.fail_counter = 0;
@@ -4064,6 +4072,18 @@ pub fn start_video_thread<F, T>(
                                         handler.texture.texture,
                                         pixelbuffer,
                                     );
+
+                                    // A GPU texture cannot be read back for an MCP
+                                    // screenshot: decode to memory from the next key frame.
+                                    if !pixelbuffer
+                                        && !handler.force_cpu
+                                        && session.ui_handler.prefer_cpu_frames()
+                                    {
+                                        log::info!("decode display #{display} to memory for MCP screenshots");
+                                        handler.force_cpu = true;
+                                        handler.reset(None);
+                                        session.refresh_video(display as _);
+                                    }
 
                                     // chroma
                                     if tmp_chroma.is_some() && last_chroma != tmp_chroma {
