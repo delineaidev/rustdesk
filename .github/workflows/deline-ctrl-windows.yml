@@ -1,19 +1,9 @@
-name: deline-ctrl-windows
+name: DELine-Tech-Lab3
 
-# DELine technician controller for Windows x64: an outgoing-only RustDesk build
-# with the built-in MCP server from rustdesk/rustdesk#16470, so a technician's
-# own AI client (Codex, Claude Code) can drive remote sessions on their PC.
-# Steps follow deline-qs-windows.yml / the x64 job in flutter-build.yml.
-#
-# Repository secret (never committed):
-#   DELINE_CTRL_CONFIG  JSON read by src/deline_qs.rs at compile time
-#                       (app name, conn-type, server, key, locked MCP options).
-#                       Its "app-name" must equal DELINE_CTRL_APP below.
-
+# Isolated test build. Only the test server public key is embedded.
 on:
-  workflow_dispatch:
   push:
-    branches: ["deline/controller-mcp"]
+    branches: ["deline/qa-v3-tech"]
 
 permissions:
   contents: read
@@ -25,7 +15,7 @@ env:
   VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   VERSION: "1.5.3"
-  DELINE_CTRL_APP: "DELine-Tech"
+  DELINE_CTRL_APP: "DELine-Tech-Lab3"
 
 jobs:
   generate-bridge:
@@ -63,13 +53,13 @@ jobs:
     needs: [generate-bridge]
     runs-on: windows-2022
     env:
-      DELINE_QS_CONFIG: ${{ secrets.DELINE_CTRL_CONFIG }}
+      DELINE_QS_CONFIG: '{"app-name":"DELine-Tech-Lab3","hard-settings":{"conn-type":"outgoing"},"override-settings":{"custom-rendezvous-server":"rd-lab.test","relay-server":"rd-lab.test","key":"17DQhsapzawSMLwvA84fhpTZj15XqXz+qaL9zurIrFM=","direct-server":"N"},"override-local-settings":{"allow-mcp-auto-approve":"N","allow-mcp-auto-approve-connect":"N"}}'
     steps:
       - name: Check configuration
         shell: bash
         run: |
           if [ -z "$DELINE_QS_CONFIG" ]; then
-            echo "DELINE_CTRL_CONFIG secret is required" >&2
+            echo "DELINE_CTRL_CONFIG is required" >&2
             exit 1
           fi
           python3 - <<'EOF'
@@ -169,21 +159,17 @@ jobs:
 
       - name: Rust tests (DELine config and MCP)
         # Same features and release profile as the build, so the compiled dependencies are reused.
-        # Non-blocking for this test build: check the step result before handing the exe out.
-        continue-on-error: true
         shell: bash
         run: |
           FEATURES=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec --vram --print-features)
           cargo test --locked --release --lib --features "$FEATURES" -- deline_qs mcp
 
       - name: Flutter MCP tests
-        continue-on-error: true
         working-directory: flutter
         run: |
           flutter test (Get-ChildItem test/mcp_*_test.dart | ForEach-Object { "test/" + $_.Name })
 
       - name: MCP smoke test (start the app, list tools over HTTP)
-        continue-on-error: true
         shell: pwsh
         run: |
           $app = $env:DELINE_CTRL_APP
@@ -214,15 +200,16 @@ jobs:
             exit 1
           }
           Write-Output ("server: " + ($ready.result.serverInfo | ConvertTo-Json -Compress))
-          try {
-            Invoke-WebRequest -Uri $url -Method Post -ContentType 'application/json' -Body $init -TimeoutSec 10 | Out-Null
-            Write-Output "UNEXPECTED: request without token was accepted"
-          } catch { Write-Output ("without token: " + $_.Exception.Response.StatusCode.value__) }
+          $unauth = Invoke-WebRequest -Uri $url -Method Post -ContentType 'application/json' -Body $init -TimeoutSec 10 -SkipHttpErrorCheck
+          if ($unauth.StatusCode -ne 401) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            throw "Expected HTTP 401 without a token, got $($unauth.StatusCode)"
+          }
           $list = Call '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
           $names = $list.result.tools | ForEach-Object { $_.name }
           Write-Output ("tools (" + $names.Count + "): " + ($names -join ', '))
           Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-          foreach ($need in 'screenshot', 'wait_for_screen', 'run_actions') {
+          foreach ($need in 'screenshot', 'wait_for_screen', 'run_actions', 'paste_windows_line', 'press_key') {
             if ($names -notcontains $need) { Write-Output "missing tool: $need"; exit 1 }
           }
 
@@ -248,6 +235,6 @@ jobs:
       - name: Upload
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: deline-tech-windows-x64-${{ github.sha }}
+          name: lab3-tech-windows-x64-${{ github.sha }}
           path: ./out
           retention-days: 7

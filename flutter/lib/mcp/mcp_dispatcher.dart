@@ -923,6 +923,45 @@ class McpDispatcher {
         },
       ),
       _Tool(
+        'paste_windows_line',
+        'Prefer this for a single line in a focused elevated Windows app '
+            'or PowerShell desktop window with clipboard sharing enabled. '
+            'Overwrites the remote clipboard. Never use for secrets or UAC. '
+            'Pastes once and requests a preview without sending Enter. '
+            'Check the window, focus and complete line visually. Only after '
+            'verification, submit separately with press_key Enter if intended. '
+            'If the preview is missing or stale, inspect again before acting. '
+            'Requires agent control and sufficient remote privileges.',
+        {
+          'session_id': _sessionIdProp,
+          'text': {'type': 'string', 'maxLength': kMcpMaxTypeChars},
+          'display': {'type': 'integer', 'minimum': 0},
+        },
+        ['session_id', 'text'],
+        _input,
+        (a) async {
+          final line = _requireString(a, 'text');
+          if (line.trim().isEmpty ||
+              line.runes.length > kMcpMaxTypeChars ||
+              RegExp(r'[\x00-\x1f\x7f-\x9f\u2028\u2029]').hasMatch(line)) {
+            throw McpToolException('Provide one nonblank line of at most '
+                '$kMcpMaxTypeChars characters without control characters.');
+          }
+          final display = _optionalInt(a, 'display');
+          if (display < 0) throw McpToolException('Invalid display.');
+          return input(
+            {
+              'session_id': sid(a),
+              'display': display,
+              'screenshot_after_change_ms': 2000,
+            },
+            () => backend.pasteText(sid(a), line),
+            done: 'Paste requested. No Enter sent. Verify the focused window '
+                'and line before submitting. Do not retry blindly.',
+          );
+        },
+      ),
+      _Tool(
         'paste_text',
         'Prefer this tool for long text, code and PowerShell prompts when '
             'clipboard sharing and application paste are available; no need '
@@ -1221,7 +1260,10 @@ class McpDispatcher {
                   '`screenshot_after_change_ms` to wait until the screen '
                   'settles and return a screenshot of the result. Use '
                   '`run_actions` to send a known sequence of inputs in one '
-                  'call and `wait_for_screen` instead of fixed sleeps.',
+                  'call and `wait_for_screen` instead of fixed sleeps. For '
+                  'a Windows PowerShell desktop prompt or elevated window, '
+                  'prefer `paste_windows_line`, verify the preview and focus, '
+                  'then use a separate `press_key` Enter only if intended.',
         };
       case 'ping':
         return {};

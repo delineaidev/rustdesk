@@ -249,6 +249,7 @@ void main() {
         'scroll',
         'type_text',
         'paste_text',
+        'paste_windows_line',
         'press_key',
         'remote_action',
         'disconnect',
@@ -858,6 +859,39 @@ void main() {
           }));
       expect(slow['result']['isError'], true);
       expect(slow['result']['content'][0]['text'], contains('60 seconds'));
+    });
+
+    test('Windows line previews the paste before a separate Enter', () async {
+      final result = await _rpc(dispatcher, _call('paste_windows_line',
+          {'session_id': 's', 'text': 'Get-Date', 'display': 1}));
+      expect(result['result']['isError'], false);
+      expect(result['result']['content'][2]['type'], 'image');
+      expect(backend.calls, [
+        'frame_seq s 1',
+        'paste s Get-Date true',
+        'wait s 1 7 2000 300',
+        'screenshot s 1',
+      ]);
+      await _rpc(dispatcher,
+          _call('press_key', {'session_id': 's', 'key': 'Enter'}));
+      expect(backend.calls.last, 'key s VK_RETURN  press');
+    });
+
+    test('Windows line rejects control characters before input', () async {
+      for (final text in ['x\r', 'x\ny', 'x\t', 'x\u001b', 'x\u2028y', ' ']) {
+        final r = await _rpc(dispatcher,
+            _call('paste_windows_line', {'session_id': 's', 'text': text}));
+        expect(r['result']['isError'], true);
+      }
+      expect(backend.calls, isEmpty);
+    });
+
+    test('failed Windows preview never retries or sends Enter', () async {
+      final r = await _rpc(dispatcher, _call('paste_windows_line',
+          {'session_id': 'shot-timeout', 'text': 'Get-Date'}));
+      expect(r['result']['content'].last['text'], contains('screenshot failed'));
+      expect(backend.calls.where((c) => c.startsWith('paste ')), hasLength(1));
+      expect(backend.calls.where((c) => c.startsWith('key ')), isEmpty);
     });
 
     test('paste_text pastes by default and can only set the clipboard',
