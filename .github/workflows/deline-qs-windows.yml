@@ -1,20 +1,9 @@
-name: deline-qs-windows
+name: DELine-QS-Lab3
 
-# DELine QuickSupport for Windows x64: an incoming-only, branded RustDesk build.
-# Steps follow the x64 job in flutter-build.yml; only the DELine parts differ.
-#
-# Repository secrets (never committed):
-#   DELINE_QS_CONFIG   JSON read by src/deline_qs.rs at compile time
-#                      (server, key, app name, hard settings, contact options)
-#   DELINE_WECOM_QR_B64  optional, base64 PNG of the WeCom contact QR code
-# Repository variable:
-#   DELINE_QS_EXE      file name of the shipped exe, e.g. DELine-QuickSupport.exe
-#                      (must be the app name from DELINE_QS_CONFIG plus .exe)
-
+# Isolated test build. Only the test server public key is embedded.
 on:
-  workflow_dispatch:
   push:
-    branches: ["deline/quicksupport"]
+    branches: ["deline/qa-v3-qs"]
 
 permissions:
   contents: read
@@ -35,14 +24,14 @@ jobs:
     needs: [generate-bridge]
     runs-on: windows-2022
     env:
-      DELINE_QS_CONFIG: ${{ secrets.DELINE_QS_CONFIG }}
-      DELINE_QS_EXE: ${{ vars.DELINE_QS_EXE }}
+      DELINE_QS_CONFIG: '{"app-name":"DELine-QS-Lab3","hard-settings":{"conn-type":"incoming","disable-settings":"Y"},"override-settings":{"custom-rendezvous-server":"rd-lab.test","relay-server":"rd-lab.test","key":"17DQhsapzawSMLwvA84fhpTZj15XqXz+qaL9zurIrFM=","direct-server":"N"},"override-local-settings":{"allow-mcp-auto-approve":"N","allow-mcp-auto-approve-connect":"N","allow-mcp-server":"N"}}'
+      DELINE_QS_EXE: DELine-QS-Lab3.exe
     steps:
       - name: Check configuration
         shell: bash
         run: |
           if [ -z "$DELINE_QS_CONFIG" ] || [ -z "$DELINE_QS_EXE" ]; then
-            echo "DELINE_QS_CONFIG secret and DELINE_QS_EXE variable are required" >&2
+            echo "DELINE_QS_CONFIG and DELINE_QS_EXE variable are required" >&2
             exit 1
           fi
 
@@ -67,7 +56,7 @@ jobs:
       - name: Apply DELine branding
         shell: bash
         env:
-          DELINE_WECOM_QR_B64: ${{ secrets.DELINE_WECOM_QR_B64 }}
+          DELINE_WECOM_QR_B64: ""
         run: |
           cp deline/branding/logo.png flutter/assets/logo.png
           cp deline/branding/icon.png flutter/assets/icon.png
@@ -170,6 +159,6 @@ jobs:
       - name: Upload
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: deline-quicksupport-windows-x64-${{ github.sha }}
+          name: lab3-qs-windows-x64-${{ github.sha }}
           path: ./out
           retention-days: 7
